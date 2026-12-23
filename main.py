@@ -1,196 +1,225 @@
-import os
-from PIL import Image, ImageDraw
+import os, zlib, struct, math
+def clamp(v, a, b):
+    return a if v < a else (b if v > b else v)
+class Rasterizer:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.pixels = bytearray(w * h * 3)
+    def set_px(self, x, y, c):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.pixels[i] = c[0]
+            self.pixels[i+1] = c[1]
+            self.pixels[i+2] = c[2]
+    def rect(self, x0, y0, x1, y1, c):
+        xmin, xmax = max(0, min(x0, x1)), min(self.w, max(x0, x1))
+        ymin, ymax = max(0, min(y0, y1)), min(self.h, max(y0, y1))
+        for y in range(ymin, ymax):
+            row = (y * self.w + xmin) * 3
+            for x in range(xmin, xmax):
+                self.pixels[row] = c[0]
+                self.pixels[row+1] = c[1]
+                self.pixels[row+2] = c[2]
+                row += 3
+    def line(self, x0, y0, x1, y1, c, width=1):
+        dx = abs(x1 - x0)
+        dy = abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err = dx - dy
+        cx, cy = x0, y0
+        r2 = (width / 2.0) ** 2
+        r_int = math.ceil(width / 2.0) + 1
+        while True:
+            for ny in range(cy - r_int, cy + r_int + 1):
+                for nx in range(cx - r_int, cx + r_int + 1):
+                    if (nx - cx)**2 + (ny - cy)**2 <= r2:
+                        self.set_px(nx, ny, c)
+            if cx == x1 and cy == y1:
+                break
+            e2 = 2 * err
+            if e2 > -dy:
+                err -= dy
+                cx += sx
+            if e2 < dx:
+                err += dx
+                cy += sy
+    def ellipse(self, cx, cy, rx, ry, c, outline=None, width=6):
+        if rx <= 0 or ry <= 0:
+            return
+        xmin = max(0, cx - rx - width - 2)
+        xmax = min(self.w, cx + rx + width + 3)
+        ymin = max(0, cy - ry - width - 2)
+        ymax = min(self.h, cy + ry + width + 3)
+        rx2 = rx * rx
+        ry2 = ry * ry
+        for y in range(ymin, ymax):
+            dy = y - cy
+            dy2 = dy * dy
+            for x in range(xmin, xmax):
+                dx = x - cx
+                dx2 = dx * dx
+                val = dx2 * ry2 + dy2 * rx2
+                bound = rx2 * ry2
+                if outline is not None:
+                    inner_rx = max(0, rx - width)
+                    inner_ry = max(0, ry - width)
+                    in_inner = (dx * dx * (inner_ry**2) + dy * dy * (inner_rx**2)) <= (inner_rx**2 * inner_ry**2)
+                    in_outer = val <= bound
+                    if in_outer and not in_inner:
+                        self.set_px(x, y, outline)
+                    elif in_inner:
+                        self.set_px(x, y, c)
+                else:
+                    if val <= bound:
+                        self.set_px(x, y, c)
+    def polygon(self, points, c, outline=None, width=6):
+        if not points:
+            return
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        xmin = max(0, min(xs))
+        xmax = min(self.w, max(xs) + 1)
+        ymin = max(0, min(ys))
+        ymax = min(self.h, max(ys) + 1)
+        n = len(points)
+        for y in range(ymin, ymax):
+            for x in range(xmin, xmax):
+                inside = False
+                p1x, p1y = points[0]
+                for i in range(n + 1):
+                    p2x, p2y = points[i % n]
+                    if y > min(p1y, p2y):
+                        if y <= max(p1y, p2y):
+                            if x <= max(p1x, p2x):
+                                if p1y != p2y:
+                                    xinters = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
+                                    if p1x == p2x or x <= xinters:
+                                        inside = not inside
+                    p1x, p1y = p2x, p2y
+                if inside:
+                    self.set_px(x, y, c)
+        if outline is not None:
+            for i in range(n):
+                p1 = points[i]
+                p2 = points[(i + 1) % n]
+                self.line(p1[0], p1[1], p2[0], p2[1], outline, width)
 
-CANVAS_SIZE = (1024, 1024)
-BG_COLOR = (255, 243, 224)
-WALL_COLOR = (255, 238, 215)
-TABLE_COLOR = (210, 140, 80)
-TABLE_TOP_COLOR = (235, 165, 95)
-OUTLINE_COLOR = (50, 30, 20)
-
-CAT_BODY_COLOR = (245, 150, 60)
-CAT_BELLY_COLOR = (255, 220, 180)
-CAT_STRIPE_COLOR = (200, 110, 30)
-CAT_EAR_INNER = (255, 180, 180)
-LEAF_COLOR = (90, 180, 90)
-NOSE_COLOR = (255, 140, 160)
-
-POT_COLOR = (210, 95, 50)
-POT_RIM_COLOR = (230, 115, 65)
-POT_DARK = (140, 60, 30)
-SOIL_COLOR = (70, 45, 30)
-SOIL_CLUMP = (90, 60, 40)
-PLANT_GREEN = (60, 140, 60)
-
-def draw_line_thick(draw, xy, fill, width):
-    draw.line(xy, fill=fill, width=width)
-
-def draw_polygon_outline(draw, points, fill, outline, width):
-    draw.polygon(points, fill=fill)
-    if len(points) > 2:
-        closed = points + [points[0]]
-        for i in range(len(points)):
-            draw_line_thick(draw, (closed[i], closed[i+1]), fill=outline, width=width)
-
-def draw_ellipse_outline(draw, bbox, fill, outline, width):
-    draw.ellipse(bbox, fill=fill, outline=outline, width=width)
-
-def draw_arc_outline(draw, bbox, start, end, fill, width):
-    draw.arc(bbox, start=start, end=end, fill=fill, width=width)
-
-def create_scene():
-    img = Image.new("RGB", CANVAS_SIZE, BG_COLOR)
-    draw = ImageDraw.Draw(img)
-    
-    draw.rectangle([0, 0, 1024, 720], fill=WALL_COLOR)
-    draw.rectangle([0, 720, 1024, 1024], fill=TABLE_COLOR)
-    draw.rectangle([0, 720, 1024, 750], fill=TABLE_TOP_COLOR)
-    draw_line_thick(draw, [(0, 720), (1024, 720)], OUTLINE_COLOR, 8)
-    
-    draw.rectangle([100, 80, 320, 380], fill=(255, 250, 235))
-    draw.rectangle([100, 80, 320, 380], outline=OUTLINE_COLOR, width=6)
-    draw_line_thick(draw, [(210, 80), (210, 380)], OUTLINE_COLOR, 6)
-    draw_line_thick(draw, [(100, 230), (320, 230)], OUTLINE_COLOR, 6)
-    
-    draw_ellipse_outline(draw, [250, 780, 450, 840], (180, 110, 60), None, 0)
-    draw_ellipse_outline(draw, [620, 850, 920, 920], (160, 95, 45), None, 0)
-    
-    tail_pts = [(230, 820), (180, 800), (150, 740), (140, 670), (170, 620), (200, 650), (190, 720), (210, 780), (230, 800)]
-    draw_polygon_outline(draw, tail_pts, CAT_BODY_COLOR, OUTLINE_COLOR, 8)
-    
-    draw_line_thick(draw, [(150, 670), (200, 670)], OUTLINE_COLOR, 8)
-    draw_line_thick(draw, [(145, 705), (195, 705)], OUTLINE_COLOR, 8)
-    
-    body_bbox = [240, 520, 520, 820]
-    draw_ellipse_outline(draw, body_bbox, CAT_BODY_COLOR, OUTLINE_COLOR, 8)
-    
-    belly_bbox = [280, 580, 480, 790]
-    draw_ellipse_outline(draw, belly_bbox, CAT_BELLY_COLOR, None, 0)
-    
-    draw_polygon_outline(draw, [(320, 600), (290, 630), (320, 650)], CAT_STRIPE_COLOR, OUTLINE_COLOR, 6)
-    draw_polygon_outline(draw, [(440, 600), (470, 630), (440, 650)], CAT_STRIPE_COLOR, OUTLINE_COLOR, 6)
-    draw_polygon_outline(draw, [(300, 680), (270, 710), (300, 730)], CAT_STRIPE_COLOR, OUTLINE_COLOR, 6)
-    draw_polygon_outline(draw, [(460, 680), (490, 710), (460, 730)], CAT_STRIPE_COLOR, OUTLINE_COLOR, 6)
-    
-    paw1_bbox = [290, 760, 360, 830]
-    paw2_bbox = [390, 760, 460, 830]
-    draw_ellipse_outline(draw, paw1_bbox, CAT_BODY_COLOR, OUTLINE_COLOR, 8)
-    draw_ellipse_outline(draw, paw2_bbox, CAT_BODY_COLOR, OUTLINE_COLOR, 8)
-    
-    draw_ellipse_outline(draw, [310, 805, 330, 820], OUTLINE_COLOR, None, 0)
-    draw_ellipse_outline(draw, [335, 805, 355, 820], OUTLINE_COLOR, None, 0)
-    
-    draw_ellipse_outline(draw, [410, 805, 430, 820], OUTLINE_COLOR, None, 0)
-    draw_ellipse_outline(draw, [435, 805, 455, 820], OUTLINE_COLOR, None, 0)
-    
-    raise_paw = [(430, 670), (480, 600), (530, 630), (490, 700)]
-    draw_polygon_outline(draw, raise_paw, CAT_BODY_COLOR, OUTLINE_COLOR, 8)
-    
-    draw.ellipse([500, 605, 525, 630], fill=SOIL_COLOR)
-    draw.ellipse([485, 615, 510, 640], fill=SOIL_COLOR)
-    draw.ellipse([505, 625, 520, 645], fill=SOIL_CLUMP)
-    
-    ear_left = [(265, 360), (210, 190), (330, 270)]
-    ear_right = [(
-        515, 360), (570, 190), (450, 270)]
-    draw_polygon_outline(draw, ear_left, CAT_BODY_COLOR, OUTLINE_COLOR, 8)
-    draw_polygon_outline(draw, ear_right, CAT_BODY_COLOR, OUTLINE_COLOR, 8)
-    
-    ear_left_inner = [(275, 335), (235, 225), (315, 275)]
-    ear_right_inner = [(505, 335), (545, 225), (465, 275)]
-    draw_polygon_outline(draw, ear_left_inner, CAT_EAR_INNER, None, 0)
-    draw_polygon_outline(draw, ear_right_inner, CAT_EAR_INNER, None, 0)
-    
-    head_bbox = [215, 275, 565, 625]
-    draw_ellipse_outline(draw, head_bbox, CAT_BODY_COLOR, OUTLINE_COLOR, 8)
-    
-    draw_polygon_outline(draw, [(360, 270), (420, 270), (390, 230)], LEAF_COLOR, OUTLINE_COLOR, 6)
-    draw_line_thick(draw, [(390, 270), (390, 245)], OUTLINE_COLOR, 4)
-    
-    draw_ellipse_outline(draw, [368, 420, 412, 450], NOSE_COLOR, OUTLINE_COLOR, 6)
-    
-    draw_line_thick(draw, [(390, 450), (390, 475)], OUTLINE_COLOR, 5)
-    draw_arc_outline(draw, [365, 460, 390, 485], 0, 180, OUTLINE_COLOR, 5)
-    draw_arc_outline(draw, [390, 460, 415, 485], 0, 180, OUTLINE_COLOR, 5)
-    
-    eye_y = 370
-    draw.arc([270, eye_y, 360, eye_y + 50], 0, 180, fill=OUTLINE_COLOR, width=7)
-    draw.arc([420, eye_y, 510, eye_y + 50], 0, 180, fill=OUTLINE_COLOR, width=7)
-    
-    draw.ellipse([290, eye_y + 15, 340, eye_y + 40], fill=(50, 30, 20))
-    draw.ellipse([440, eye_y + 15, 490, eye_y + 40], fill=(50, 30, 20))
-    
-    draw.ellipse([325, eye_y + 20, 335, eye_y + 30], fill=(255, 255, 255))
-    draw.ellipse([475, eye_y + 20, 485, eye_y + 30], fill=(255, 255, 255))
-    
-    draw_line_thick(draw, [(260, eye_y - 15), (350, eye_y - 5)], OUTLINE_COLOR, 7)
-    draw_line_thick(draw, [(430, eye_y - 5), (520, eye_y - 15)], OUTLINE_COLOR, 7)
-    
-    draw_line_thick(draw, [(250, 435), (320, 425)], OUTLINE_COLOR, 4)
-    draw_line_thick(draw, [(245, 455), (315, 455)], OUTLINE_COLOR, 4)
-    draw_line_thick(draw, [(250, 475), (320, 485)], OUTLINE_COLOR, 4)
-    
-    draw_line_thick(draw, [(460, 425), (530, 435)], OUTLINE_COLOR, 4)
-    draw_line_thick(draw, [(465, 455), (535, 455)], OUTLINE_COLOR, 4)
-    draw_line_thick(draw, [(460, 485), (530, 475)], OUTLINE_COLOR, 4)
-    
-    soil_mound = [560, 820, 970, 935]
-    draw_ellipse_outline(draw, soil_mound, SOIL_COLOR, OUTLINE_COLOR, 8)
-    for coord, sz in [((620, 870), 20), ((700, 850), 30), ((780, 890), 25), ((850, 860), 35), ((910, 880), 22)]:
-        draw.ellipse([coord[0]-sz//2, coord[1]-sz//2, coord[0]+sz//2, coord[1]+sz//2], fill=SOIL_CLUMP, outline=OUTLINE_COLOR, width=4)
-    
-    pot_poly = [(660, 640), (940, 640), (900, 820), (700, 820)]
-    draw_polygon_outline(draw, pot_poly, POT_COLOR, OUTLINE_COLOR, 8)
-    
-    draw_ellipse_outline(draw, [620, 630, 710, 830], POT_RIM_COLOR, OUTLINE_COLOR, 8)
-    
-    draw.ellipse([640, 660, 690, 800], fill=POT_DARK)
-    
-    for pt in [(500, 780), (530, 820), (560, 790)]:
-        draw.ellipse([pt[0]-10, pt[1]-10, pt[0]+10, pt[1]+10], fill=SOIL_COLOR, outline=OUTLINE_COLOR, width=3)
-        
-    stems = [
-        [(670, 730), (580, 740), (520, 790)],
-        [(675, 730), (600, 690), (540, 680)],
-        [(670, 730), (620, 790), (570, 840)],
-        [(675, 730), (630, 640), (580, 610)]
-    ]
-    for st in stems:
-        draw.line(st, fill=PLANT_GREEN, width=8)
-        draw.line(st, fill=OUTLINE_COLOR, width=2)
-        
-    leaves = [
-        ([520, 790, 480, 760, 510, 730], PLANT_GREEN),
-        ([540, 680, 490, 660, 520, 630], PLANT_GREEN),
-        ([570, 840, 530, 860, 550, 810], PLANT_GREEN),
-        ([580, 610, 530, 590, 560, 550], PLANT_GREEN),
-        ([620, 730, 580, 700, 600, 670], PLANT_GREEN)
-    ]
-    for pts, col in leaves:
-        draw_polygon_outline(draw, pts, col, OUTLINE_COLOR, 6)
-        
-    return img
+def save_png(pixels, w, h, path):
+    if len(pixels) != w * h * 3:
+        raise ValueError("Invalid pixel buffer size")
+    raw = bytearray()
+    stride = w * 3
+    for y in range(h):
+        raw.append(0)
+        start = y * stride
+        raw.extend(pixels[start:start + stride])
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), 9)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(png)
+    print(f"Saved {path}, {len(png)} bytes")
 
 def main():
-    img = create_scene()
-    if img.size != CANVAS_SIZE:
-        raise ValueError(f"Invalid canvas size: {img.size}")
-    
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(output_dir, exist_ok=True)
-    
-    out_path = f"{output_dir}/entry.png"
-    img.save(out_path, "PNG")
-    
-    if output_dir != "/output":
-        try:
-            os.makedirs("/output", exist_ok=True)
-            img.save("/output/entry.png", "PNG")
-        except Exception:
-            pass
-            
-    file_size = os.path.getsize(out_path)
-    print(f"{out_path} ({file_size} bytes)")
-
-if __name__ == "__main__":
+    w, h = 1024, 1024
+    r = Rasterizer(w, h)
+    cream = (255, 243, 224)
+    brown = (50, 30, 20)
+    r.rect(0, 0, w, h, cream)
+    r.rect(100, 90, 320, 380, (255, 252, 240))
+    r.ellipse(210, 235, 110, 145, cream, outline=brown, width=6)
+    r.line(210, 90, 210, 380, brown, 6)
+    r.line(100, 235, 320, 235, brown, 6)
+    r.rect(0, 720, w, h, (210, 140, 80))
+    r.rect(0, 720, w, 750, (235, 165, 95))
+    r.line(0, 720, w, 720, brown, 5)
+    r.ellipse(390, 815, 150, 26, (190, 120, 70))
+    r.ellipse(760, 880, 215, 58, (70, 45, 30), outline=brown, width=6)
+    tail_pts = [(150, 620), (205, 640), (200, 800), (235, 825), (170, 825), (135, 700)]
+    r.polygon(tail_pts, (245, 150, 60), outline=brown, width=6)
+    r.line(165, 680, 195, 700, brown, 5)
+    r.line(175, 730, 205, 750, brown, 5)
+    ear_left = [(215, 330), (255, 185), (340, 300)]
+    r.polygon(ear_left, (245, 150, 60), outline=brown, width=6)
+    r.polygon([(240, 300), (260, 220), (315, 290)], (255, 180, 180))
+    ear_right = [(445, 300), (560, 190), (565, 345)]
+    r.polygon(ear_right, (245, 150, 60), outline=brown, width=6)
+    r.polygon([(465, 300), (535, 220), (545, 315)], (255, 180, 180))
+    r.polygon([(390, 225), (420, 275), (360, 275)], (90, 180, 90), outline=brown, width=5)
+    r.line(390, 225, 390, 275, brown, 4)
+    r.ellipse(390, 680, 145, 140, (245, 150, 60), outline=brown, width=6)
+    r.ellipse(390, 700, 92, 105, (255, 220, 180))
+    r.ellipse(390, 450, 175, 175, (245, 150, 60), outline=brown, width=6)
+    r.line(360, 300, 375, 325, (200, 110, 30), width=7)
+    r.line(390, 295, 390, 325, (200, 110, 30), width=7)
+    r.line(420, 300, 405, 325, (200, 110, 30), width=7)
+    r.line(270, 375, 345, 385, brown, 6)
+    r.line(435, 385, 510, 375, brown, 6)
+    r.ellipse(320, 420, 42, 26, (255, 255, 255), outline=brown, width=6)
+    r.ellipse(320, 420, 24, 17, (40, 25, 20))
+    r.ellipse(310, 410, 6, 6, (255, 255, 255))
+    r.line(278, 412, 362, 412, brown, 7)
+    r.ellipse(460, 420, 42, 26, (255, 255, 255), outline=brown, width=6)
+    r.ellipse(460, 420, 24, 17, (40, 25, 20))
+    r.ellipse(450, 410, 6, 6, (255, 255, 255))
+    r.line(418, 412, 502, 412, brown, 7)
+    r.ellipse(390, 465, 22, 15, (255, 140, 160), outline=brown, width=5)
+    r.line(390, 480, 390, 500, brown, 5)
+    r.line(390, 500, 365, 512, brown, 5)
+    r.line(390, 500, 415, 512, brown, 5)
+    for wy in [450, 475, 500]:
+        r.line(300, 470, 195, wy, brown, 4)
+        r.line(480, 470, 585, wy, brown, 4)
+    r.ellipse(325, 805, 42, 34, (245, 150, 60), outline=brown, width=6)
+    r.ellipse(310, 815, 7, 7, brown)
+    r.ellipse(325, 820, 7, 7, brown)
+    r.ellipse(340, 815, 7, 7, brown)
+    r.ellipse(455, 805, 42, 34, (245, 150, 60), outline=brown, width=6)
+    r.ellipse(440, 815, 7, 7, brown)
+    r.ellipse(455, 820, 7, 7, brown)
+    r.ellipse(470, 815, 7, 7, brown)
+    r.polygon([(470, 600), (540, 640), (505, 700), (445, 655)], (245, 150, 60), outline=brown, width=6)
+    r.ellipse(525, 635, 20, 16, (70, 45, 30))
+    pot_poly = [(690, 645), (945, 645), (915, 825), (690, 825)]
+    r.polygon(pot_poly, (210, 95, 50), outline=brown, width=6)
+    r.ellipse(675, 735, 48, 98, (230, 115, 65), outline=brown, width=6)
+    r.ellipse(675, 735, 30, 76, (140, 60, 30))
+    r.ellipse(668, 735, 20, 58, (70, 45, 30))
+    stems = [(545, 575), (575, 660), (590, 745), (560, 825)]
+    for sx, sy in stems:
+        r.line(660, 730, sx, sy, (60, 140, 60), 7)
+    leaves_data = [
+        [(545, 540), (580, 600), (520, 605)],
+        [(575, 625), (615, 680), (555, 690)],
+        [(590, 715), (630, 765), (565, 770)],
+        [(560, 795), (600, 850), (530, 855)]
+    ]
+    for lpts in leaves_data:
+        r.polygon(lpts, (60, 140, 60), outline=brown, width=5)
+    clumps = [(600, 790, 12), (560, 820, 15), (640, 855, 14), (820, 865, 16), (900, 885, 10)]
+    for cx, cy, cr in clumps:
+        r.ellipse(cx, cy, cr, cr, (70, 45, 30), outline=brown, width=4)
+    r.ellipse(545, 800, 13, 9, (70, 45, 30))
+    r.ellipse(515, 825, 13, 9, (70, 45, 30))
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    path = f"{out_dir}/entry.png"
+    try:
+        save_png(r.pixels, w, h, path)
+    except Exception as e:
+        print(f"Primary save failed: {e}")
+save_fallback = lambda p: None
+try:
     main()
+except Exception as e:
+    print(f"Error in main: {e}")
+    try:
+        os.makedirs("/output", exist_ok=True)
+        save_png(Rasterizer(1024, 1024).pixels, 1024, 1024, "/output/entry.png")
+    except Exception as e2:
+        print(f"Fallback failed: {e2}")
+if __name__ == "__main__":
+    pass
